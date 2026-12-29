@@ -1,0 +1,83 @@
+services:
+  mcp-proxy:
+    image: ghcr.io/sparfenyuk/mcp-proxy:v0.15.4-debian-node
+    restart: unless-stopped
+    ports:
+      - "18080:18080"
+    read_only: true
+    working_dir: /data
+    environment:
+      HOME: /data
+      UV_CACHE_DIR: /data/.cache/uv
+      UV_LINK_MODE: copy
+      NPM_CONFIG_CACHE: /data/.npm
+      PYTHONDONTWRITEBYTECODE: "1"
+      # 可选。仅在宿主机设置此变量时启用入站 Bearer 认证。
+      MCP_PROXY_AUTH_TOKEN:
+    volumes:
+      - ./config:/config:ro
+      - ./data:/data
+      - ./bin:/opt/bin
+      - ./tmp:/tmp
+
+    # 保留镜像的 init 进程。启动时将镜像自带的 Linux 程序同步到宿主机。
+    entrypoint:
+      - /usr/bin/catatonit
+      - --
+      - /bin/sh
+      - -ec
+      - |
+        config=/config/mcp-servers.json
+        if [ ! -f "$$config" ]; then
+          echo "Missing ./config/mcp-servers.json" >&2
+          exit 1
+        fi
+
+        cd /opt/bin
+        for tool in node uv uvx; do
+          if [ ! -x "$$tool" ] || ! (cd /usr/local/bin && sha256sum "$$tool") | sha256sum -c --status; then
+            cp -LT --remove-destination "/usr/local/bin/$$tool" "$$tool.new"
+            mv -fT "$$tool.new" "$$tool"
+          fi
+        done
+        export PATH="/opt/bin:$$PATH"
+        {
+          echo "Linux $$(uname -m)"
+          printf 'node '; node --version
+          printf 'npm '; npm --version
+          uv --version
+          uvx --version
+          mcp-proxy --version
+        } > versions.txt.new
+        mv -fT versions.txt.new versions.txt
+        cd /data
+
+        # 仅在文件内容变化且 JSON 语法正确时，通知代理退出，由 Docker 重启。
+        original=$$(sha256sum "$$config")
+        (
+          seen=$$original
+          while sleep 3; do
+            current=$$(sha256sum "$$config" 2>/dev/null) || continue
+            [ "$$current" != "$$seen" ] || continue
+            seen=$$current
+            [ "$$current" != "$$original" ] || continue
+            if ! python -c 'import json, sys; json.load(sys.stdin.buffer)' < "$$config" 2>/dev/null; then
+              echo 'Invalid JSON, keeping the running configuration' >&2
+              continue
+            fi
+            echo 'mcp-servers.json changed, restarting mcp-proxy'
+            kill -TERM "$$$$"
+            exit
+          done
+        ) &
+        exec mcp-proxy "$$@" --named-server-config "$$config"
+      - mcp-proxy
+    command:
+      - --port=18080
+      - --host=0.0.0.0
+      - --allow-origin=*
+      - --allowed-host=mcp-proxy:18080
+      # 局域网访问时，加上客户端实际使用的宿主机 IP 或域名和端口。
+      # - --allowed-host=192.168.1.10:18080
+      - --pass-environment
+      - --log-level=WARNING
